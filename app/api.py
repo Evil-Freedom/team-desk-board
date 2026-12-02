@@ -18,6 +18,7 @@ from http.server import SimpleHTTPRequestHandler
 
 from . import approvals as approvals_mod
 from . import attendance as attendance_mod
+from . import verify as verify_mod
 from . import config, contacts, db, oauth, status
 from . import tasks as tasks_mod
 from . import bitable as bitable_mod
@@ -279,6 +280,42 @@ class Handler(SimpleHTTPRequestHandler):
     # 无需登录即可访问：登录流程本身，加上只允许本机调用的内部接口（各自在 handler 里校验来源）
     OPEN_PATHS = {"/login", "/oauth/callback", "/api/health", "/api/digest", "/api/announce",
                   "/demo", "/internal/attendance/self"}
+
+    def _internal_verify_enqueue(self):
+        """QuickLaunch 报「某人刚打卡了」，登记一条待核验事件。
+
+        与 /internal/attendance/self 同样的三条边界：只认服务间签名、
+        只认已绑定设备、不接受 open_id 入参（由 device_id 反查）。
+        """
+        # 必须先取原始 body 再验签：签名覆盖了 body 的 sha256，
+        # 用空 body 去验会一律 401（这个坑我踩了一次）
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if 0 < n <= self.MAX_BODY else b""
+        ok, reason = internal_auth.verify(self.headers, "POST", self.path, raw)
+        if not ok:
+            db.log(False, "internal", f"拒绝内部核验请求：{reason}")
+            return self._json({"ok": False, "error": "unauthorized"}, 401)
+
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return self._json({"ok": False, "error": "invalid_json"}, 400)
+        device_id = str((body or {}).get("device_id") or "").strip()
+        if not device_id:
+            return self._json({"ok": False, "error": "缺少 device_id"}, 400)
+
+        bind = ((config.load().get("quicklaunch") or {}).get("device_bindings") or {})
+        open_id = bind.get(device_id)
+        if not open_id:
+            return self._json({"ok": False, "error": "device_not_bound"}, 403)
+
+        r = verify_mod.enqueue(
+            device_id=device_id,
+            open_id=open_id,
+            business_date=(body or {}).get("attendance_date"),
+            event_id=(body or {}).get("event_id"),
+        )
+        return self._json(r, 202 if r.get("created") else 200)
 
     def _internal_self(self):
         """QuickLaunch 取「本人」考勤证据。三条硬边界：
@@ -633,6 +670,8 @@ class Handler(SimpleHTTPRequestHandler):
         # 内部接口要先拿原始 body 验签，不能走 _read_body（它会先把流读空）
         if path == "/internal/morning/plan":
             return self._internal_plan()
+        if path == "/internal/verify/enqueue":
+            return self._internal_verify_enqueue()
 
         ident = None
         if path not in self.OPEN_PATHS:

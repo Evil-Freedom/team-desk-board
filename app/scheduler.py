@@ -14,7 +14,7 @@
 import threading
 import time
 
-from . import api, config, db, morning
+from . import api, config, db, morning, verify
 
 
 class Scheduler:
@@ -22,6 +22,7 @@ class Scheduler:
         self._stop = threading.Event()
         self._thread = None
         self._morning_thread = None
+        self._verify_thread = None
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -30,8 +31,13 @@ class Scheduler:
                                         name="ql-board-sync")
         self._morning_thread = threading.Thread(target=self._morning_loop, daemon=True,
                                                 name="ql-board-morning")
+        # 个人考勤事件核验：10 秒心跳，只处理「打卡事件后到期待查」的那几条，
+        # 与 5 分钟的全量同步、30 秒的晨间心跳互不干扰。
+        self._verify_thread = threading.Thread(target=self._verify_loop, daemon=True,
+                                               name="ql-board-verify")
         self._thread.start()
         self._morning_thread.start()
+        self._verify_thread.start()
 
     def stop(self):
         self._stop.set()
@@ -46,6 +52,22 @@ class Scheduler:
 
             minutes = max(1, int(config.load().get("sync_minutes") or 5))
             self._stop.wait(minutes * 60)
+
+    def _verify_loop(self):
+        """10 秒一次，只看本地待核验队列。
+
+        为什么独立线程而不是塞进 _loop：全量同步一轮可能跑几十秒，
+        塞进去会让核验延迟从 75 秒变成不可预期。
+        """
+        while not self._stop.is_set():
+            try:
+                stat = verify.tick()
+                if stat.get("confirmed") or stat.get("unknown"):
+                    db.log(True, "scheduler",
+                           f"考勤核验 confirmed={stat['confirmed']} unknown={stat['unknown']}")
+            except Exception as e:
+                db.log(False, "scheduler", f"verify tick: {e!r}"[:300])
+            self._stop.wait(10)
 
     def _morning_loop(self):
         """30 秒一次的心跳：只看库里状态，不联网，成本可以忽略。"""

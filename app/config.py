@@ -24,6 +24,7 @@
 }
 """
 import json
+import sys
 import os
 import threading
 
@@ -61,6 +62,7 @@ DEFAULTS = {
     "internal_token": "",
 }
 
+LAST_ERROR = ""
 _lock = threading.Lock()
 
 
@@ -72,7 +74,13 @@ def load():
         try:
             with open(PATH, encoding="utf-8") as f:
                 return {**DEFAULTS, **json.load(f)}
-        except Exception:
+        except Exception as e:
+            # 读不到配置时绝不能静默退回默认值：那会让「设备未绑定」「白名单为空」
+            # 这类错误看起来像业务问题，实际是文件权限。至少要在 journald 里留痕。
+            global LAST_ERROR
+            LAST_ERROR = f"{type(e).__name__}: {e}"
+            print(f"[config] 读取 {PATH} 失败，已退回默认配置：{LAST_ERROR}",
+                  file=sys.stderr)
             return dict(DEFAULTS)
 
 

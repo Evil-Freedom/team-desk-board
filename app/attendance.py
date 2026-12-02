@@ -415,3 +415,36 @@ def last_log():
             "SELECT ts, ok, scope, message FROM attendance_sync_log ORDER BY id DESC LIMIT 1"
         ).fetchone()
     return dict(row) if row else None
+
+def fetch_one(open_id, day=None, run_id=""):
+    """只查一个人当天的考勤。事件核验专用。
+
+    与 sync() 的区别：不遍历成员、不批量、不写 sync 日志。
+    返回 (row|None, err)。row 为 None 且 err 为空 = 确实还没有记录（不是失败）。
+    """
+    from . import oauth
+
+    day = day or today()
+    conf = config.load()
+    app_id, secret = conf.get("app_id"), conf.get("app_secret")
+    if not app_id or not secret:
+        return None, "缺少应用凭证"
+
+    token, err = oauth.get_valid_token(open_id, app_id, secret)
+    if err:
+        return None, f"token: {err}"
+
+    data, e = feishu.attendance_by_user(token, day)
+    if e:
+        return None, str(e)
+
+    rows = parse_user_tasks(data)
+    rows = [r for r in rows if r.get("check_in_record_id")]
+    if not rows:
+        return None, ""                      # 还没有记录，不是错误
+
+    r = rows[0]
+    r["open_id"] = open_id
+    save_identity(open_id, r["employee_no"], "user")
+    _upsert(r, day, run_id or "", "per_user")
+    return r, ""

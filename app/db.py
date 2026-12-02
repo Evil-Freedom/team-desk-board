@@ -134,6 +134,26 @@ SCHEMA = [
         updated_at  INTEGER
     )""",
     "CREATE INDEX IF NOT EXISTS idx_att_identity_no ON attendance_identity(employee_no)",
+    # 个人考勤事件核验：event_id 唯一 = 幂等锚点，同一打卡事件永不重复核验
+    """
+    CREATE TABLE IF NOT EXISTS attendance_verifications (
+        event_id        TEXT PRIMARY KEY,
+        device_id       TEXT NOT NULL,
+        open_id         TEXT NOT NULL,
+        business_date   TEXT NOT NULL,
+        trigger_time    INTEGER NOT NULL,
+        attempt         INTEGER NOT NULL DEFAULT 0,
+        first_check_at  INTEGER,
+        second_check_at INTEGER,
+        result          TEXT NOT NULL,
+        evidence_source TEXT,
+        evidence_time   INTEGER,
+        evidence_ref    TEXT,
+        notified_at     INTEGER,
+        updated_at      INTEGER NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_av_pending "
+    "ON attendance_verifications(result, business_date)",
     # 一次性公告：主键即幂等键。宁可多发不出去，也不能发两遍。
     """
     CREATE TABLE IF NOT EXISTS announcements (
