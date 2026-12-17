@@ -155,13 +155,23 @@ def sync_all(with_attendance=False, run_id=None, day=None):
         auth = approvals_mod.sync_absences()
         if not auth.get("ok"):
             auth["fallback"] = approvals_mod.sync_all_authorized()
-        t = tasks_mod.sync_all_authorized()
+        # 待办类次要源必须与「人/审批/考勤」隔离：曾经因为一条共享飞书任务
+        # 主键冲突抛 IntegrityError，把整轮 sync_all 打断，考勤一步没跑，
+        # 结果连续 12 天日报被 skipped。次要源可以失败，主线不能断。
+        def _isolated(name, fn):
+            try:
+                return fn()
+            except Exception as e:
+                db.log(False, "sync", f"{name} 失败（不影响后续）：{e!r}"[:300])
+                return {"ok": False, "error": repr(e)[:200]}
+
+        t = _isolated("tasks", lambda: tasks_mod.sync_all_authorized())
 
         # 另外两个待办源，各自独立：一个挂了不影响另一个。
         #   bitable  一张共享表，负责人统筹用
         #   im_todo  群里发 #待办 命令，随手记
-        bt = bitable_mod.sync_records()
-        im = im_todo_mod.poll_commands()
+        bt = _isolated("bitable", lambda: bitable_mod.sync_records())
+        im = _isolated("im_todo", lambda: im_todo_mod.poll_commands())
 
         att = attendance_mod.sync(day=day, run_id=run_id) if with_attendance else None
 

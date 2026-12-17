@@ -68,9 +68,15 @@ def sync_feishu_tasks(open_id, token):
         # 先清掉旧的飞书任务，再整批写入：任务被删或完成，这里自然消失
         conn.execute("DELETE FROM todos WHERE open_id=? AND source='feishu'", (open_id,))
         for r in rows:
+            # 共享任务会被多个人的未完成列表返回，而 id=fs_{guid} 是主键。
+            # 用 ON CONFLICT 更新而不是裸 INSERT：同一条共享任务归最后同步到的人，
+            # 至少不会让一个次要待办源的冲突把整轮统采（含考勤）全都带崩。
             conn.execute("""
                 INSERT INTO todos (id, open_id, title, status, due_ts, source, created_at, updated_at)
                 VALUES (?,?,?, 'open', ?, 'feishu', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    open_id=excluded.open_id, title=excluded.title,
+                    due_ts=excluded.due_ts, updated_at=excluded.updated_at
             """, (r[0], r[1], r[2], r[3], r[4], r[4]))
     return len(rows), None
 

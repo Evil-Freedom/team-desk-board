@@ -146,6 +146,14 @@ def _callback(row, rec):
         现在看板库里已经有记录了，mailer 一查就命中，会立刻转成 checkin_success
         并创建强杀动作——这正是我们要复用、而不是重写的那条路径。
     """
+    # 只对「当天」的确认回调 mailer。
+    # mailer 的 self_evidence 用 now-600 秒时间窗：对历史日期必然查不到，
+    # 它会把事件当成「无证据」重新 enqueue 回来 → 10 秒一圈无限循环。
+    if row["business_date"] != attendance.today():
+        _mark(row["event_id"], notified_at=int(time.time()))
+        db.log(True, "verify", f"历史日期 {row['business_date']} 已确认，不回调 mailer")
+        return True
+
     url, token = _mailer_conf()
     if not url or not token:
         db.log(False, "verify", "未配置 quicklaunch.mailer_url/ingest_token，跳过回调")
