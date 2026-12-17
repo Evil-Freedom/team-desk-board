@@ -150,6 +150,8 @@ SCHEMA = [
         evidence_time   INTEGER,
         evidence_ref    TEXT,
         notified_at     INTEGER,
+        notify_attempt  INTEGER NOT NULL DEFAULT 0,
+        notify_next_at  INTEGER,
         updated_at      INTEGER NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_av_pending "
@@ -209,6 +211,12 @@ def _migrate(conn):
     for col, ddl in (("loc", "TEXT"), ("status", "TEXT DEFAULT 'normal'")):
         if col not in mcols:
             conn.execute(f"ALTER TABLE members ADD COLUMN {col} {ddl}")
+    # 核验回调用：失败重试计数与下次重试时刻（旧库补列）
+    vcols = {r["name"] for r in conn.execute("PRAGMA table_info(attendance_verifications)")}
+    for col, ddl in (("notify_attempt", "INTEGER NOT NULL DEFAULT 0"),
+                     ("notify_next_at", "INTEGER")):
+        if col not in vcols:
+            conn.execute(f"ALTER TABLE attendance_verifications ADD COLUMN {col} {ddl}")
 
 
 def log(ok, scope, message):

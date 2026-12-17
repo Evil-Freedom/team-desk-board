@@ -310,7 +310,11 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8")) if raw else {}
         except Exception:
             return self._json({"ok": False, "error": "invalid_json"}, 400)
-        device_id = str((body or {}).get("device_id") or "").strip()
+        # 签名合法但 body 不是对象（数组/字符串）时直接 400，
+        # 否则后面 .get() 抛 AttributeError 变成 500，误导排查方向
+        if not isinstance(body, dict):
+            return self._json({"ok": False, "error": "invalid_json"}, 400)
+        device_id = str(body.get("device_id") or "").strip()
         if not device_id:
             return self._json({"ok": False, "error": "缺少 device_id"}, 400)
 

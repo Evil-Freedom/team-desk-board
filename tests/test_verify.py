@@ -41,7 +41,16 @@ class VerifyTest(unittest.TestCase):
             return self.next_rec, self.next_err
 
         attendance.fetch_one = fake_fetch
-        verify._callback = lambda row, rec: self.called.append(row["event_id"])
+
+        # 模拟「回调成功」：记一笔并写 notified_at（真实实现成功时也会写），
+        # 否则同一轮 tick 的补发重试会把同一条事件再调一次。
+        def fake_cb(row, rec, **kw):
+            self.called.append(row["event_id"])
+            verify._mark(row["event_id"], notified_at=int(time.time()), notify_next_at=None)
+            return True
+
+        self._orig_cb = verify._callback
+        verify._callback = fake_cb
 
     def tearDown(self):
         db.PATH, config.PATH = self._db, self._cfg
@@ -198,6 +207,59 @@ class VerifyTest(unittest.TestCase):
         self.assertIn("应到", json.dumps(c, ensure_ascii=False))
         r = digest.send_once()
         self.assertIn("ok", r)
+
+
+    # ---------------------------------------------------- 审查修复回归
+    def test_due_not_blocked_by_waiting_rows(self):
+        """#1：25 条处于二次等待（attempt=1, age<180）的行不能占满 LIMIT 把新事件饿死。"""
+        for i in range(25):
+            self._eq(event=f"w{i:02d}", now=T0)
+        with db.session() as conn:
+            conn.execute("UPDATE attendance_verifications SET attempt=1 WHERE event_id LIKE ?",
+                         ("w%",))
+        # 用另一台设备：同设备当天 25 条已超 ENQUEUE_DAILY_CAP，新事件会被上限拦掉
+        self._eq(event="fresh", now=T0 + 90, device="dev2")   # 到期 T0+165
+        due = verify._due(T0 + 170)
+        self.assertEqual(["fresh"], [r["event_id"] for r in due])
+
+    def test_callback_retry_with_backoff(self):
+        """#2：确认后回调失败 → 按 30/120/300 退避重试，最多 3 次。"""
+        verify._callback = self._orig_cb           # 用真实实现测失败路径
+        with open(config.PATH, "w", encoding="utf-8") as f:
+            json.dump({"department": "运营部",
+                       "quicklaunch": {"mailer_url": "http://127.0.0.1:9",
+                                       "ingest_token": "tok"}}, f, ensure_ascii=False)
+        day = attendance.today()
+        self._eq(day=day)
+        self.next_rec = {"employee_no": "E1", "check_in_record_id": "r",
+                         "check_in_time": T0}
+        t = T0 + verify.FIRST_DELAY_S + 1
+        verify.tick(now=t)
+        row = self._rows()[0]
+        self.assertEqual("CONFIRMED", row["result"])
+        self.assertEqual(1, row["notify_attempt"])
+        self.assertIsNone(row["notified_at"])
+
+        verify.tick(now=t + 1)                     # 退避中，不应重试
+        self.assertEqual(1, self._rows()[0]["notify_attempt"])
+        verify.tick(now=t + 31)                    # 第 2 次
+        self.assertEqual(2, self._rows()[0]["notify_attempt"])
+        verify.tick(now=t + 31 + 121)              # 第 3 次（到上限）
+        self.assertEqual(3, self._rows()[0]["notify_attempt"])
+        verify.tick(now=t + 31 + 121 + 5000)       # 放弃后不再增加
+        self.assertEqual(3, self._rows()[0]["notify_attempt"])
+
+    def test_enqueue_daily_cap(self):
+        """#3：同设备同天入队上限 6 条；已存在的同一事件重复提交不被误标 throttled。"""
+        for i in range(verify.ENQUEUE_DAILY_CAP):
+            r = self._eq(event=f"cap{i}", now=T0 + i)
+            self.assertTrue(r["created"])
+        over = self._eq(event="cap-over", now=T0 + 100)
+        self.assertFalse(over["created"])
+        self.assertTrue(over.get("throttled"))
+        dup = self._eq(event="cap0", now=T0 + 200)
+        self.assertFalse(dup["created"])
+        self.assertFalse(dup.get("throttled"))
 
 
 if __name__ == "__main__":
